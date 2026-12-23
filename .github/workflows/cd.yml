@@ -1,0 +1,311 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+  PYTHON_VERSION: '3.12'
+  NODE_VERSION: '20'
+
+jobs:
+  security-scan:
+    name: Security scanning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Bandit (fails on HIGH severity findings)
+        run: |
+          pip install bandit
+          bandit -r backend/app -lll -ii -f txt
+
+      - name: Python dependency audit
+        run: |
+          pip install pip-audit
+          if [ -f backend/requirements.txt ]; then
+            pip-audit -r backend/requirements.txt
+          elif [ -f requirements.txt ]; then
+            pip-audit -r requirements.txt
+          else
+            echo "No requirements.txt; skipping pip-audit"
+          fi
+
+      - name: npm audit (fails on critical)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=critical
+          else
+            echo "No package-lock.json; skipping npm audit"
+          fi
+
+      - name: Trivy filesystem scan (secrets + critical vulns)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          scan-type: fs
+          scanners: vuln,secret
+          severity: CRITICAL
+          exit-code: '1'
+          ignore-unfixed: true
+
+  backend-tests:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    needs: security-scan
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: ${{ github.run_id }}-ci
+          POSTGRES_DB: nexus_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U nexus" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://nexus:${{ github.run_id }}-ci@localhost:5432/nexus_test
+      REDIS_URL: redis://localhost:6379/0
+      SECRET_KEY: ci-${{ github.run_id }}-${{ github.sha }}
+      ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f backend/requirements.txt ]; then pip install -r backend/requirements.txt
+          elif [ -f requirements.txt ]; then pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then pip install -e .
+          fi
+          pip install pytest pytest-asyncio pytest-cov httpx
+      - name: Run migrations
+        run: |
+          if [ -f alembic.ini ]; then alembic upgrade head
+          elif [ -f backend/alembic.ini ]; then cd backend && alembic upgrade head
+          fi
+      - name: Unit + integration tests with coverage
+        run: pytest backend/tests --ignore=backend/tests/e2e --cov=backend/app --cov-report=xml --cov-report=term -q
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  frontend-tests:
+    name: Frontend build & tests
+    runs-on: ubuntu-latest
+    needs: security-scan
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Type check & lint
+        run: |
+          npm run --if-present typecheck
+          npm run --if-present lint
+      - name: Unit tests
+        run: npm run --if-present test -- --run
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: ignore
+
+  e2e:
+    name: E2E (Docker stack + Playwright + API workflows)
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-tests]
+    env:
+      POSTGRES_PASSWORD: e2e-${{ github.run_id }}
+      SECRET_KEY: e2e-${{ github.run_id }}-${{ github.sha }}
+      NEXUS_API_URL: http://localhost:8000
+      NEXUS_WEB_URL: http://localhost:5173
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Start stack
+        run: docker compose up -d --build --wait --wait-timeout 240
+      - name: API workflow tests
+        run: |
+          pip install pytest httpx
+          pytest backend/tests/e2e -v --junitxml=e2e-api.xml
+      - name: Playwright UI journeys
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test -c tests/e2e/playwright.config.ts --project=chromium
+      - name: Load test thresholds (calendar PATCH p95, CRUD p95)
+        run: |
+          pip install httpx
+          python scripts/load_test.py --users 10 --iterations 20
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-reports
+          path: |
+            e2e-api.xml
+            frontend/playwright-report
+          if-no-files-found: ignore
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
+
+  build-push:
+    name: Build & push images
+    runs-on: ubuntu-latest
+    needs: e2e
+    if: github.event_name != 'pull_request'
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/backend:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/backend:staging
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.frontend
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/frontend:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_PREFIX }}/frontend:staging
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+      - name: Scan built backend image
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.IMAGE_PREFIX }}/backend:${{ steps.meta.outputs.tag }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    needs: build-push
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          SSH_HOST: ${{ secrets.STAGING_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+      - name: Sync deployment files
+        env:
+          SSH_USER: ${{ secrets.STAGING_USER }}
+          SSH_HOST: ${{ secrets.STAGING_HOST }}
+        run: |
+          ssh -i ~/.ssh/id_deploy "$SSH_USER@$SSH_HOST" 'mkdir -p ~/nexus/nginx ~/nexus/scripts'
+          scp -i ~/.ssh/id_deploy docker-compose.prod.yml "$SSH_USER@$SSH_HOST:~/nexus/"
+          scp -i ~/.ssh/id_deploy nginx/nginx.conf "$SSH_USER@$SSH_HOST:~/nexus/nginx/"
+          scp -i ~/.ssh/id_deploy scripts/seed_prod.sh "$SSH_USER@$SSH_HOST:~/nexus/scripts/"
+      - name: Pull images & roll out
+        env:
+          SSH_USER: ${{ secrets.STAGING_USER }}
+          SSH_HOST: ${{ secrets.STAGING_HOST }}
+          IMAGE_TAG: ${{ needs.build-push.outputs.tag }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          REGISTRY_PATH: ${{ env.IMAGE_PREFIX }}
+        run: |
+          ssh -i ~/.ssh/id_deploy "$SSH_USER@$SSH_HOST" \
+            "GHCR_TOKEN='$GHCR_TOKEN' GHCR_USER='$GHCR_USER' IMAGE_TAG='$IMAGE_TAG' REGISTRY='${REGISTRY_PATH}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd ~/nexus
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          export IMAGE_TAG REGISTRY
+          docker compose --env-file .env.prod -f docker-compose.prod.yml pull backend frontend
+          docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 180
+          docker image prune -f
+          REMOTE
+      - name: Smoke test staging
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 10 "$STAGING_URL/health" >/dev/null; then echo "healthy"; exit 0; fi
+            sleep 8
+          done
+          echo "Staging smoke test failed"; exit 1
+      - name: Post-deploy API workflow tests
+        env:
+          NEXUS_API_URL: ${{ vars.STAGING_URL }}
+        run: |
+          pip install pytest httpx
+          pytest backend/tests/e2e -v -k 'Auth or MyDay or Calendar'
