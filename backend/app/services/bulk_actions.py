@@ -373,3 +373,9 @@ def _result(user_id: uuid.UUID, op: Operation, failed: List[Dict[str, str]], req
         "undoable": op.undoable,
         **history.state(user_id),
     }
+
+
+# Module logger (defined at import time; used for audit/diagnostic messages).
+import logging  # noqa: E402
+
+logger = logging.getLogger(__name__)
